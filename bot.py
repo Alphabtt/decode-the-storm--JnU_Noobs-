@@ -12,13 +12,22 @@ P = {
     "late": 0.3214,   # 0.5*450/700
     "eb": 0.0857,     # 60/700
     "res": 3.0,       # battery reserve
-    "iters": 40, "wmax": 22.0, "wtick": 1.3,   # search effort; limits on counted work (million units) per map and per tick
+    "seed": 23,
+    "tn": 12, "tq": 3, "dg": 0.0,   # flight simulation: exact within tn ticks, start rounded to tq ticks after that; smallest gain worth a detour
+    "iters": 40, "wmax": 4.5, "wtick": 0.15, "wmin": 0.008, "wf": 2.0, "whard": 8.0, "itmin": 8,   # search effort; limits on counted work per map and per tick (seconds of CPU on the test machine)
+    "dc": 1,                 # 1: give up loaded cargo when its delivery is not worth crossing a no-fly zone
+    "far": 1,                # 1: land on the far side of the delivery disc when the near side is in a storm or no-fly zone
+    "ki": 1,                 # 1: keep the least bad route of a drone for which nothing is safe
+    "zw": 35,                # wait at a hub inside a no-fly zone when the zone ends within this many ticks
+    "ofr": 3,                # offer a rejected order again every ofr ticks
     "temp": 12.0,
     "scan": 0.35,
     "tz0": 185.0, "tz1": 228.0,   # opportunity cost fades out between these ticks
     "depoff": 10.0,
     "mix": "",
     "hs": 0.30, "rs": 0.42,     # budget shares of HEAVY and RUNNER in the draft (rest: SCOUT)
+    "hm": 0,                 # 1: home hubs in proportion to charging pads
+    "rs0": 0.6,              # RUNNER share below a budget of 700 (no HEAVY there)
     "tv": 1.0, "rel": 30.0, "bout": 0.5,
     "L0": 11.0, "q": 0.6, "Hz": 25, "xw": 0.6, "al": 0.5,   # near-term value of an available drone given who else is available
     "cs": 0.0,               # class scarcity exponent (demand share / supply share of a class)
@@ -26,6 +35,8 @@ P = {
     "to": 0.0,               # outage penalty when choosing the final hub
     "via": 1, "vr": 1.2, "vd": 30.0,   # hub stops with cargo on board (recharge / extra pickup on the way)
     "mS": 1.0, "mR": 1.0, "mH": 1.0,
+    "esc": 1, "sf": 1,       # leave storms by the short way; smallest shortfall when nothing is safe
+    "pr": 1,                 # plan around charging pads that other drones are going to use
 }
 STRICT = False
 hypot = math.hypot
@@ -44,11 +55,18 @@ RH = 24.95   # dock radius with margin
 class SkyFleetController:
     # ------------------------------------------------------------------ draft
     def select_fleet(self, config):
+        if STRICT: return self._draft(config)
+        try: return self._draft(config)
+        except Exception: return None      # the engine then uses the default fleet of the map
+
+    def _draft(self, config):
         B = int(config["fleet_budget"]); hubs = [h["id"] for h in config["hubs"]]; mx = int(config["max_fleet_size"])
-        sp = config["drone_specs"]; cS, cR, cH = (int(sp[c]["cost"]) for c in CLS)
+        sp = config["drone_specs"]; cS, cR, cH = (max(1, int(sp[c]["cost"])) for c in CLS)
         if P["mix"]: nS, nR, nH = (int(q) for q in P["mix"].split("/"))
         else:
             best = None; fit = 700 <= B <= 1300 and (cS, cR, cH) == (80, 110, 150)
+            # very small budgets: more drones beat bigger drones (measured at 600 and 650)
+            hs, rs = (0.0, P["rs0"]) if B < 700 else (P["hs"], P["rs"])
             for nH in range(B // cH + 1):
                 for nR in range((B - nH * cH) // cR + 1):
                     nS = min(mx - nH - nR, (B - nH * cH - nR * cR) // cS)
@@ -58,9 +76,18 @@ class SkyFleetController:
                         q = -(DW[0] * nS + DW[1] * nR + DW[2] * nH + DW[3] * nS * nS + DW[4] * nR * nR + DW[5] * nH * nH
                               + DW[6] * nS * nR + DW[7] * nS * nH + DW[8] * nR * nH)
                     else:
-                        q = 1e6 + abs(nH * cH / B - P["hs"]) + abs(nR * cR / B - P["rs"]) + 3.0 * (B - nH * cH - nR * cR - nS * cS) / B
+                        q = 1e6 + abs(nH * cH / B - hs) + abs(nR * cR / B - rs) + 3.0 * (B - nH * cH - nR * cR - nS * cS) / B
                     if best is None or (q, nH, nR) < best[0]: best = ((q, nH, nR), nS, nR, nH)
+            if best is None or not hubs: return None      # nothing affordable: the engine then uses the default fleet
             nS, nR, nH = best[1:]
+        # home hubs: never one without charging pads; with hm=1 hubs with more pads get more drones
+        pads = {h["id"]: int(h.get("charge_pads", 1)) for h in config["hubs"]}; ok = [h for h in hubs if pads[h] > 0] or hubs
+        if P["hm"]:
+            seq = []; cn = {h: 0 for h in ok}
+            for _ in range(nS + nR + nH):
+                h = min(ok, key=lambda q: ((cn[q] + 1.0) / max(1, pads[q]) if P["hm"] == 1 else cn[q] + 1.0, ok.index(q))); cn[h] += 1; seq.append(h)
+            hubs = seq
+        else: hubs = ok
         out = []; k = 0; nh = len(hubs)
         # spread every class over the hubs; heavies first in execution order
         for cl, n in (("HEAVY", nH), ("RUNNER", nR), ("SCOUT", nS)):
@@ -77,7 +104,7 @@ class SkyFleetController:
         self.hid = [h["id"] for h in config["hubs"]]; self.hix = {h: i for i, h in enumerate(self.hid)}
         self.hx = [float(h["x"]) for h in config["hubs"]]; self.hy = [float(h["y"]) for h in config["hubs"]]
         self.pads = [int(h["charge_pads"]) for h in config["hubs"]]; self.nh = len(self.hid)
-        self.rng = random.Random(12345)
+        self.rng = random.Random(P["seed"])
         self.oid = {}; self.on = []
         self.ox = []; self.oy = []; self.ow = []; self.oh = []; self.ov = []; self.od = []; self.oe = []
         self.via = []
@@ -85,8 +112,9 @@ class SkyFleetController:
         self.did = [d["id"] for d in config["drones"]]; self.nd = len(self.did)
         self.dc = [CLS.index(d["drone_class"]) for d in config["drones"]]
         self.R = [((),) for _ in self.did]
-        self.wk = 0.0; self.wind = {}; self.sig = None; self.eco = 0; self.fin = None; self.fh = {}
+        self.offd = {}; self.lpen = 0.0; self.PH = []; self.wk = 0.0; self.wind = {}; self.sig = None; self.eco = 0; self.fin = None; self.fh = {}
         self.surge = {}; self.lastr = {}; self.tgt = {}
+        self.padb = [None] * self.nd; self.pb = None; self.rec = None; self.chev = {}
         self.bo = [dict() for _ in self.hid]
         self.segc = {}; self.flc = {}
         self.dem = [1300.0, 1550.0, 1250.0]   # value demanded from each class so far (prior: about 15 orders)
@@ -230,7 +258,33 @@ class SkyFleetController:
                 if ax * ax + ay * ay < q * q: return self.hleg(c, x, y, tx, ty, r, t, nx, ny, n, qx, qy)
         return n, qx, qy, n * self.BAS[c] + 0.035 * sqrt(L2), 0.12 * n, 0.0
 
+    def bad(self, x, y, t):
+        """Centre (and kind: 0 storm, 1 zone) of a storm or no-fly zone that covers (x,y) at tick t."""
+        for X, Y, Rr, mr in self.S:
+            if t < len(Rr):
+                ax = X[t] - x; ay = Y[t] - y; q = Rr[t] + 0.5
+                if ax * ax + ay * ay <= q * q: return X[t], Y[t], 0
+        for zx, zy, zr, zs, ze in self.Z:
+            if zs - 1 <= t <= ze and hypot(x - zx, y - zy) <= zr + 0.3: return zx, zy, 1
+        return None
+
+    def dleg(self, c, x, y, o, t, nx, ny):
+        """Flight to the delivery disc of order o, and the direction its landing point is biased to. A landing point inside a
+        storm or no-fly zone is replaced by one on the far side of the disc when that takes no longer."""
+        tx = self.ox[o]; ty = self.oy[o]
+        q = self.leg(c, x, y, tx, ty, RD, t, nx, ny)
+        if P["far"] and 0 < q[0] < 99:
+            b = self.bad(q[1], q[2], t + q[0])
+            if b is not None:
+                l = hypot(tx - b[0], ty - b[1]) or 1.0
+                fx = tx + 100.0 * (tx - b[0]) / l; fy = ty + 100.0 * (ty - b[1]) / l
+                q2 = self.leg(c, x, y, tx, ty, RD, t, fx, fy)
+                if q2[0] <= q[0] + b[2] and self.bad(q2[1], q2[2], t + q2[0]) is None: return q2, fx, fy
+        return q, nx, ny
+
     def hleg(self, c, x, y, tx, ty, r, t, nx, ny, n, qx, qy):
+        # far ahead the start tick is rounded down: those flights are planned again, exactly, before they happen
+        if t > self.now + P["tn"]: t -= t % P["tq"]
         key = (c, int(x * 4), int(y * 4), int(tx * 4), int(ty * 4), t, r, int(nx), int(ny), self.eco)
         q = self.segc.get(key)
         if q is None: q = self.segc[key] = self.hleg2(c, x, y, tx, ty, r, t, n, qx, qy)
@@ -243,7 +297,10 @@ class SkyFleetController:
             return res if want_step else res[:6]
         tw = 1.0 if self.eco else 14.0
         best = None; bc = 1e18
-        if res[7]: best = res; bc = res[0] * tw + 1.6 * res[3] + res[5]
+        if res[7]:
+            best = res; bc = res[0] * tw + 1.6 * res[3] + res[5]
+            # just grazing a storm: no detour can save more than this
+            if not want_step and res[5] == 0.0 and 1.6 * (res[3] - n * self.BAS[c] - 0.035 * hypot(qx - x, qy - y)) < P["dg"]: return res[:6]
         key = (c, int(x * 4), int(y * 4), int(tx * 4), int(ty * 4), t, r, self.eco)
         q = self.flc.get(key)
         if q is None:
@@ -252,7 +309,11 @@ class SkyFleetController:
             k = min(t + (n >> 1), len(self.CX) - 2)
             S2 = [s for s in self.S if segd(x, y, tx, ty, s[0][k], s[1][k]) <= s[3] + 3.0 * n + 105.0]
             Z2 = [z for z in self.Z if z[3] <= t + 2 * n + 6 and t <= z[4] and segd(x, y, tx, ty, z[0], z[1]) <= z[2] + 105.0]
-            for side in ((1, -1) if res[7] else (0, 1, -1)) + ((2,) if res[5] > 0 else ()):
+            sides = (1, -1) if res[7] else (0, 1, -1)
+            if res[5] > 0: sides += (2,)
+            if P["esc"] and not res[7] and (any(hypot(x - s[0][t], y - s[1][t]) <= s[2][t] + 0.5 for s in S2)
+                                            or any(z[3] <= t <= z[4] and hypot(x - z[0], y - z[1]) <= z[2] + 0.5 for z in Z2)): sides += (3,)
+            for side in sides:
                 f = self.fly(c, x, y, tx, ty, r, t, side, S2, Z2, fc, tw)
                 if f is not None:
                     cst = f[0] * tw + 1.6 * f[3] + f[5]
@@ -273,39 +334,66 @@ class SkyFleetController:
         ok=False if a storm/NFZ start would slow the drone down."""
         CX = self.CX; CY = self.CY; c0 = CX[t]; c1 = CY[t]
         sx = (qx - x - CX[t + n] + c0) / n; sy = (qy - y - CY[t + n] + c1) / n
-        bas = self.BAS[c]; self.wk += 8.0 + 4.0 * n
+        bas = self.BAS[c]; self.wk += 2.0 * n
         e = 0.0; m = 0.0; pen = 0.0; hits = 0; ok = True
-        px, py = x, y
+        px, py = x, y; S = self.S; Z = [z for z in self.Z if z[3] < t + n and t <= z[4]]
         for i in range(1, n + 1):
             k = t + i - 1; ax = x + i * sx + CX[k + 1] - c0; ay = y + i * sy + CY[k + 1] - c1; mu = 1.0
-            for X, Y, Rr, mr in self.S:
-                cx = X[k]; cy = Y[k]; R = Rr[k] + 0.8
-                if hypot(px - cx, py - cy) <= R: ok = False
-                if segd(px, py, ax, ay, cx, cy) <= R: mu = 2.4; hits += 1
-            for zx, zy, zr, zs, ze in self.Z:
+            ex = ax - px; ey = ay - py; L2 = ex * ex + ey * ey
+            for X, Y, Rr, mr in S:
+                cx = X[k] - px; cy = Y[k] - py; R = Rr[k] + 0.8; R *= R
+                if cx * cx + cy * cy <= R: ok = False; mu = 2.4; hits += 1
+                elif L2 > 1e-9:
+                    u = (cx * ex + cy * ey) / L2
+                    if u > 0.0:
+                        if u > 1.0: u = 1.0
+                        cx -= u * ex; cy -= u * ey
+                        if cx * cx + cy * cy <= R: mu = 2.4; hits += 1
+            for zx, zy, zr, zs, ze in Z:
                 if zs <= k <= ze:
-                    if hypot(px - zx, py - zy) <= zr + 0.3: ok = False
-                    if segd(px, py, ax, ay, zx, zy) <= zr + 0.3: hits += 1; pen += 450.0; e += 6.0
-            e += (bas + 0.035 * hypot(ax - px, ay - py)) * mu; m += 0.12 * mu
+                    cx = zx - px; cy = zy - py; R = zr + 0.3; R *= R
+                    if cx * cx + cy * cy <= R: ok = False; hits += 1; pen += 450.0; e += 6.0
+                    elif L2 > 1e-9:
+                        u = (cx * ex + cy * ey) / L2
+                        if u > 0.0:
+                            if u > 1.0: u = 1.0
+                            cx -= u * ex; cy -= u * ey
+                            if cx * cx + cy * cy <= R: hits += 1; pen += 450.0; e += 6.0
+            e += (bas + 0.035 * hypot(ex, ey)) * mu; m += 0.12 * mu
             px, py = ax, ay
         return n, qx, qy, e, m, pen, hits, ok, (sx + CX[t + 1] - c0, sy + CY[t + 1] - c1), 0
 
     def fly(self, c, x, y, tx, ty, r, t, side, S, Z, lim=1e18, tw=14.0):
         """Tick-by-tick flight that steers around storms and active NFZs on one side
-        (side=0: straight through, side=2: straight, but hover in front of an NFZ that is about to expire)."""
-        v = self.SPD[c]; base = self.BAS[c]; vm = v + 9.0; em = 1.6 * (base / vm + 0.035) + tw / vm
+        (side=0: straight through, side=2: straight, but hover in front of an NFZ that is about to expire,
+        side=3: from inside a storm or NFZ, leave by the short way first)."""
+        sd = 1; v = self.SPD[c]; base = self.BAS[c]; vm = v + 9.0; em = 1.6 * (base / vm + 0.035) + tw / vm
         e = 0.0; m = 0.0; pen = 0.0; n = 0; first = None; hits = 0
         while True:
             dx = tx - x; dy = ty - y; d = hypot(dx, dy)
             if d <= r: break
-            if n * tw + 1.6 * e + pen + (d - r) * em > lim: self.wk += 14.0 * n; return None
+            if n * tw + 1.6 * e + pen + (d - r) * em > lim: self.wk += 18.0 + (3.8 + 0.22 * (len(S) + len(Z))) * n; return None
             if n >= 45 or t >= TMAX + 40: n = 99; pen += 999.0; break
-            s = v
+            s = v; ins = None
             for X, Y, Rr, mr in S:
-                if hypot(x - X[t], y - Y[t]) <= Rr[t] + 0.5: s *= 0.55; break
+                ax = x - X[t]; ay = y - Y[t]; q = Rr[t] + 0.5
+                if ax * ax + ay * ay <= q * q: s *= 0.55; ins = (X[t], Y[t]); break
             for zx, zy, zr, zs, ze in Z:
-                if zs <= t <= ze and hypot(x - zx, y - zy) <= zr + 0.5: s *= 0.5; break
+                if zs <= t <= ze:
+                    ax = x - zx; ay = y - zy; q = zr + 0.5
+                    if ax * ax + ay * ay <= q * q: s *= 0.5; ins = (zx, zy); break
             hx = dx / d; hy = dy / d
+            if side == 3:
+                if ins is None: hx, hy = self.steer(x, y, hx, hy, d, r, t, v, sd, tx, ty, S, Z)
+                else:
+                    # refraction: a tick inside costs much more, so head almost straight outwards
+                    ux = x - ins[0]; uy = y - ins[1]; q = hypot(ux, uy)
+                    if q > 1.0:
+                        ux /= q; uy /= q; co = ux * hx + uy * hy; si = ux * hy - uy * hx
+                        sd = -1 if si > 0 else 1
+                        k = (abs(si) if co > 0 else 1.0) / (3.0 if tw < 5.0 else 2.1); g = sqrt(1.0 - k * k)
+                        if si < 0: k = -k
+                        hx = ux * g - uy * k; hy = uy * g + ux * k
             if side == 1 or side == -1: hx, hy = self.steer(x, y, hx, hy, d, r, t, v, side, tx, ty, S, Z)
             wx = self.DX[t]; wy = self.DY[t]
             al = hx * wx + hy * wy
@@ -333,39 +421,72 @@ class SkyFleetController:
                     continue
             if ax < 1.0 or ax > 999.0 or ay < 1.0 or ay > 999.0:
                 ax = min(999.0, max(1.0, ax)); ay = min(999.0, max(1.0, ay)); pen += 5.0
+            ex = ax - x; ey = ay - y; L2 = ex * ex + ey * ey
             for X, Y, Rr, mr in S:
-                if segd(x, y, ax, ay, X[t], Y[t]) <= Rr[t] + 0.5: mu = 2.4; hits += 1; break
+                cx = X[t] - x; cy = Y[t] - y; R = Rr[t] + 0.5; R *= R
+                if cx * cx + cy * cy > R:
+                    if L2 <= 1e-9: continue
+                    u = (cx * ex + cy * ey) / L2
+                    if u <= 0.0: continue
+                    if u > 1.0: u = 1.0
+                    cx -= u * ex; cy -= u * ey
+                    if cx * cx + cy * cy > R: continue
+                mu = 2.4; hits += 1; break
             for zx, zy, zr, zs, ze in Z:
-                if zs <= t <= ze and segd(x, y, ax, ay, zx, zy) <= zr + 0.3: pen += 450.0; e += 6.0; hits += 1
+                if zs <= t <= ze:
+                    cx = zx - x; cy = zy - y; R = zr + 0.3; R *= R
+                    if cx * cx + cy * cy > R:
+                        if L2 <= 1e-9: continue
+                        u = (cx * ex + cy * ey) / L2
+                        if u <= 0.0: continue
+                        if u > 1.0: u = 1.0
+                        cx -= u * ex; cy -= u * ey
+                        if cx * cx + cy * cy > R: continue
+                    pen += 450.0; e += 6.0; hits += 1
             e += (base + 0.035 * g) * mu; m += 0.12 * mu
             if first is None: first = (sx, sy)
             x = ax; y = ay; t += 1; n += 1
-        self.wk += 14.0 * n
+        self.wk += 18.0 + (3.8 + 0.22 * (len(S) + len(Z))) * n
         return n, x, y, e, m, pen, hits, True, first or (0.0, 0.0), 1
 
     def steer(self, x, y, hx, hy, d, r, t, v, side, tx, ty, S, Z):
+        """Turn the heading so that it passes the obstacles ahead on the given side."""
+        obs = []; dr = d - r; N1 = TMAX + 89
+        for X, Y, Rr, mr in S:
+            ax = X[t] - x; ay = Y[t] - y; dc = hypot(ax, ay) - 0.5 * Rr[t]
+            te = t + int(dc / v) if dc > 0.0 else t
+            if te > N1: te = N1
+            ax = X[te] - x; ay = Y[te] - y; dc = hypot(ax, ay); R0 = Rr[te]
+            if Rr[t] > R0: R0 = Rr[t]
+            R = R0 + 6.0
+            if dc - R > dr: continue                    # beyond the target
+            td = t + int(d / v)
+            if td > N1: td = N1
+            dt = hypot(tx - X[td], ty - Y[td])
+            if dt < R + 1.0:
+                if dt + r < R0 + 1.0: continue          # target is inside the storm: no way around it
+                R = max(R0 + 1.0, min(R, dt + 0.5 * r - 1.0))
+            if dc >= R - 10.0: obs.append((ax, ay, dc, R))     # (already deep inside: go straight)
+        for zx, zy, zr, zs, ze in Z:
+            ax = zx - x; ay = zy - y; dc = hypot(ax, ay); R = zr + 4.0
+            if dc - R > dr: continue
+            dt = hypot(tx - zx, ty - zy)
+            if dt < R + 1.0:
+                if dt + r < zr + 1.0: continue
+                R = max(zr + 1.0, min(R, dt + 0.5 * r - 1.0))
+            if t + max(0.0, dc - R) / v - 1 > ze or t + (dc + R) / v * 1.3 + 1 < zs: continue
+            if dc >= R - 10.0: obs.append((ax, ay, dc, R))
+        if not obs: return hx, hy
         for _ in range(3):
             hit = None; hd = 1e9
-            for X, Y, Rr, mr in S:
-                ax = X[t] - x; ay = Y[t] - y; dc = hypot(ax, ay)
-                te = min(t + int(max(0.0, dc - 0.5 * Rr[t]) / v), len(X) - 1)
-                ax = X[te] - x; ay = Y[te] - y; dc = hypot(ax, ay); R0 = max(Rr[te], Rr[t]); R = R0 + 6.0
-                td = min(t + int(d / v), len(X) - 1); dt = hypot(tx - X[td], ty - Y[td])
-                if dt < R + 1.0:
-                    if dt + r < R0 + 1.0: continue      # target is inside the storm: no way around it
-                    R = max(R0 + 1.0, min(R, dt + 0.5 * r - 1.0))
-                q = self._blk(ax, ay, dc, R, hx, hy, d, r)
-                if q and dc - R < hd: hd = dc - R; hit = (ax, ay, dc, R)
-            for zx, zy, zr, zs, ze in Z:
-                ax = zx - x; ay = zy - y; dc = hypot(ax, ay); R = zr + 4.0
-                dt = hypot(tx - zx, ty - zy)
-                if dt < R + 1.0:
-                    if dt + r < zr + 1.0: continue
-                    R = max(zr + 1.0, min(R, dt + 0.5 * r - 1.0))
-                t1 = t + max(0.0, dc - R) / v; t2 = t + (dc + R) / v * 1.3
-                if t1 - 1 > ze or t2 + 1 < zs: continue
-                q = self._blk(ax, ay, dc, R, hx, hy, d, r)
-                if q and dc - R < hd: hd = dc - R; hit = (ax, ay, dc, R)
+            for q in obs:
+                ax, ay, dc, R = q
+                if dc - R >= hd: continue
+                al = ax * hx + ay * hy
+                if al <= 0: continue
+                pp = ax * hy - ay * hx; pp *= pp; R2 = R * R
+                if pp >= R2 * 0.9999 or al - sqrt(R2 - pp) > dr: continue
+                hd = dc - R; hit = q
             if hit is None: break
             ax, ay, dc, R = hit
             if dc <= R * 1.0001:
@@ -381,25 +502,12 @@ class SkyFleetController:
             hx, hy = nhx, nhy
         return hx, hy
 
-    @staticmethod
-    def _blk(ax, ay, dc, R, hx, hy, d, r):
-        al = ax * hx + ay * hy
-        if al <= 0: return False
-        pp = ax * hy - ay * hx
-        if pp * pp >= R * R * 0.9999: return False
-        ent = al - sqrt(max(0.0, R * R - pp * pp))
-        if ent > d - r: return False
-        if dc < R - 10.0: return False       # already deep inside: go straight
-        # target itself inside the obstacle: cannot avoid
-        gx = hx * d - ax; gy = hy * d - ay
-        return True
-
     # ------------------------------------------------------------------ trips
     def seg(self, c, x, y, dels, eh, w, t):
         """Fly `dels` in order then dock at hub eh. Returns (energy, end tick, delivery ticks, penalty, energy at last drop, tick after last drop)."""
         ox = self.ox; oy = self.oy; ow = self.ow; leg = self.leg
         E = 0.0; pen = 0.0; td = []
-        n = len(dels); ex = self.hx[eh]; ey = self.hy[eh]
+        n = len(dels); ex = self.hx[eh]; ey = self.hy[eh]; self.wk += 3.8 * (n + 1)
         for i in range(n):
             o = dels[i]
             if i + 1 < n: q = dels[i + 1]; nx = ox[q]; ny = oy[q]
@@ -408,8 +516,12 @@ class SkyFleetController:
                 k, x, y, e, m, p = leg(c, x, y, ox[o], oy[o], self.SEN[c] - 3.0, t, nx, ny)
                 t += k; E += e + m * w; pen += p; td.append(t)
                 continue
-            k, x, y, e, m, p = leg(c, x, y, ox[o], oy[o], RD, t, nx, ny)
+            k, x, y, e, m, p = self.dleg(c, x, y, o, t, nx, ny)[0]
             t += k; E += e + m * w + 0.3; pen += p
+            for X, Y, Rr, mr in self.S:
+                if t >= len(Rr): break
+                ax = X[t] - x; ay = Y[t] - y; q = Rr[t] + 0.5
+                if ax * ax + ay * ay <= q * q: E += 0.42; break      # dropping inside a storm costs 2.4 times as much
             for zx, zy, zr, zs, ze in self.Z:
                 if zs <= t <= ze and hypot(x - zx, y - zy) <= zr + 0.3: pen += 450.0; E += 6.0
             td.append(t); t += 1; w -= ow[o]
@@ -459,13 +571,45 @@ class SkyFleetController:
 
     def chg(self, h, t, k):
         """Tick at which k powered charge ticks at hub h are complete when starting at t."""
-        bo = self.bo[h]
+        bo = self.bo[h]; q = self.pb.get(h) if self.pb else None
+        if q is not None:
+            while k > 0:
+                for a, b in bo:
+                    if a <= t <= b: t = b + 1
+                if t >= TMAX or not q[t]: k -= 1
+                t += 1
+            return t
         if not bo: return t + k
         while k > 0:
             for a, b in bo:
                 if a <= t <= b: t = b + 1
             t += 1; k -= 1
         return t
+
+    def reserve(self):
+        """Simulate the planned charging of all drones and mark, for each drone, the ticks in which others fill all pads of a hub."""
+        now = self.now; by = {}; self.padb = [None] * self.nd
+        for d, L in self.chev.items():
+            for h, t, k, f in L: by.setdefault(h, []).append([t, k, f, d])
+        for h, L in by.items():
+            n = self.pads[h]
+            if len({q[3] for q in L}) <= n: continue
+            use = {}; bo = self.bo[h]; t = min(q[0] for q in L); end = min(TMAX, now + 90)
+            while t < end:
+                if not any(a <= t <= b for a, b in bo):
+                    A = sorted((q for q in L if q[0] <= t and q[1] > 0), key=lambda q: (q[2], q[3]))
+                    for q in A[:n]: q[1] -= 1; q[2] += 9.0 / self.BMX[self.dc[q[3]]]; use.setdefault(t, []).append(q[3])
+                t += 1
+            for d in range(self.nd):
+                if not self.alive[d]: continue
+                full = None
+                for t, ds in use.items():
+                    if len(ds) - (d in ds) >= n:
+                        if full is None: full = bytearray(TMAX + 1)
+                        full[t] = 1
+                if full is not None:
+                    if self.padb[d] is None: self.padb[d] = {}
+                    self.padb[d][h] = full
 
     def reval(self, di, route):
         key = (di, route)
@@ -475,7 +619,7 @@ class SkyFleetController:
 
     def _reval(self, di, route):
         """Simulate one drone's whole plan; value in reward units."""
-        self.wk += 16.0
+        self.wk += 2.0 + 2.3 * len(route); self.pb = self.padb[di]
         c = self.dc[di]; now = t = self.now; b = self.db[di]; x = self.dx[di]; y = self.dy[di]
         w = self.dw[di]; dock = self.dock[di]; cap = self.CAP[c] + 1e-6; bmx = self.BMX[c]; res = P["res"]
         eh = dock
@@ -493,6 +637,10 @@ class SkyFleetController:
                     while j > 0 and route[j][0] != oh[o]: j -= 1
                     if j <= 0: return NEG, None
                     ldw[o] = j
+        if ldw is not None:
+            ld = [[] for _ in range(n)]
+            for j in range(1, n):
+                for o in route[j][1]: ld[ldw.get(o, j)].append(o)
         d0 = route[0]
         started = False
         if d0 or n == 1 or dock != route[1][0]:
@@ -514,23 +662,20 @@ class SkyFleetController:
                             if b < need - res + 1.0: return NEG, None
                     else:
                         if need > bmx: return NEG, None
-                        k = ceil((need - b) / 9.0); t = self.chg(dock, t, k); b = min(bmx, b + 9.0 * k)
+                        k = ceil((need - b) / 9.0)
+                        if self.rec is not None: self.rec.append((dock, t, k, b / bmx))
+                        t = self.chg(dock, t, k); b = min(bmx, b + 9.0 * k)
                         S = self.pseg(di, c, x, y, d0, eh, w, t)
                         if b < S[0] + 1.0: return NEG, None
                 for o, td in zip(d0, S[2]):
                     val += self.oval(o, td, 0); w -= ow[o]
-                val -= S[3]; Et += S[0]; b -= S[0]; t = S[1]
+                val -= S[3]; Et += S[0]; b -= S[0]; t = S[1]; self.lpen += S[3]
         for i in range(1, n):
             h, dels = route[i]
             if t >= TMAX - 1: return NEG, None
-            if ldw is None:
-                lw = 0.0
-                for o in dels: lw += ow[o]
-            else:
-                lw = 0.0
-                for j in range(i, n):
-                    for o in route[j][1]:
-                        if ldw.get(o, j) == i and oh[o] == h and o not in cg: lw += ow[o]
+            lo = dels if ldw is None else ld[i]      # orders loaded at this stop
+            lw = 0.0
+            for o in lo: lw += ow[o]
             w += lw
             if w > cap: return NEG, None
             L = 1 if lw > 0 else 0
@@ -544,17 +689,14 @@ class SkyFleetController:
             if i + 1 == n and S[1] > TMAX - 1: need = min(need, S[4] + res + S[6])
             t1 = t
             rel = 0
-            if ldw is None:
-                for o in dels:
-                    if osp[o] > rel: rel = osp[o]
-            else:
-                for j in range(i, n):
-                    for o in route[j][1]:
-                        if ldw.get(o, j) == i and oh[o] == h and osp[o] > rel: rel = osp[o]
+            for o in lo:
+                if osp[o] > rel: rel = osp[o]
             if b < need or rel > t:
                 if need > bmx: return NEG, None
                 if b < need:
-                    k = ceil((need - b) / 9.0); t1 = self.chg(h, t, k); b = min(bmx, b + 9.0 * k)
+                    k = ceil((need - b) / 9.0)
+                    if self.rec is not None: self.rec.append((h, t, k, b / bmx))
+                    t1 = self.chg(h, t, k); b = min(bmx, b + 9.0 * k)
                 if rel > t1:
                     k = rel - t1
                     if not self.bo[h]: b = min(bmx, b + 9.0 * k)
@@ -566,12 +708,10 @@ class SkyFleetController:
             if ldw is None:
                 for o, td in zip(dels, S[2]): val += self.oval(o, td, t1); w -= ow[o]
             else:
-                for j in range(i, n):
-                    for o in route[j][1]:
-                        if ldw.get(o, j) == i: tl[o] = t1
+                for o in lo: tl[o] = t1
                 for o, td in zip(dels, S[2]): val += self.oval(o, td, tl.get(o, t1)); w -= ow[o]
             if w < 0: w = 0.0
-            val -= S[3]; Et += S[0]; b -= S[0]; t = S[1]
+            val -= S[3]; Et += S[0]; b -= S[0]; t = S[1]; self.lpen += S[3]
         if b < 0: b = 0.0
         te = t if t < TMAX else TMAX
         if eh < 0: eh = 0
@@ -624,16 +764,17 @@ class SkyFleetController:
             out.append(base[c] * min(1.6, max(0.6, r ** P["cs"])))
         return out
 
-    def set_ph(self):
+    def set_ph(self, only=-1):
         """PH[d][h][t]: value of drone d being available at hub h from tick t on. In the near term an extra drone is worth
         less the more capable drones will be available there at the same time."""
         nh = self.nh; now = self.now; H = min(TMAX, now + int(P["Hz"])); L = P["lam"]; LAM = self.LAM
         tot = sum(self.cnt); rr = [((self.cnt[h] + 6.0) / (tot + 6.0 * nh) * nh) ** P["al"] for h in range(nh)]
         base = [0.0] * (TMAX + 1)
         for t in range(TMAX - 1, now - 1, -1): base[t] = base[t + 1] + LAM[t]
-        lq = math.log(P["q"]); self.PH = []
+        lq = math.log(P["q"]); old = self.PH; self.PH = []
         mc = self.class_mult()
         for d in range(self.nd):
+            if only >= 0 and d != only: self.PH.append(old[d]); continue
             row = []; c = self.dc[d]; mu = mc[c]
             for h in range(nh):
                 ev = [0.0] * (H + 2 - now)
@@ -645,8 +786,10 @@ class SkyFleetController:
                     if eh != h: w *= P["xw"] * max(0.0, 1.0 - hypot(self.hx[h] - self.hx[eh], self.hy[h] - self.hy[eh]) / 700.0)
                     ev[max(0, te - now)] += w
                 p = [mu * q for q in base] if mu != 1.0 else base[:]; k = P["L0"] * rr[h] / L * mu; n = 0.0; f = [0.0] * (H - now)
+                g = k
                 for t in range(now, H):
-                    n += ev[t - now]; f[t - now] = k * math.exp(lq * n) * LAM[t]
+                    if ev[t - now]: n += ev[t - now]; g = k * math.exp(lq * n)
+                    f[t - now] = g * LAM[t]
                 acc = p[H]
                 for t in range(H - 1, now - 1, -1): acc += f[t - now]; p[t] = acc
                 row.append(p)
@@ -655,7 +798,9 @@ class SkyFleetController:
     def note(self, ds, R):
         """Remember when and where each drone becomes available under the current plan."""
         for d in ds:
+            if P["pr"]: self.rec = []
             v = self._reval(d, R[d])[0]
+            if P["pr"]: self.chev[d] = self.rec; self.rec = None
             self.av[d] = (self.lte, self.leh) if v > NEG / 2 else (self.now + 15, max(0, self.dock[d]))
 
     def last_hub(self, d, r):
@@ -767,8 +912,8 @@ class SkyFleetController:
             else: out.append(s)
         return tuple(out)
 
-    def improve(self, R, F, U, iters, lim):
-        rng = self.rng; nd = self.nd; live = [d for d in range(nd) if self.alive[d]]
+    def improve(self, R, F, U, iters, lim, hard):
+        rng = self.rng; nd = self.nd; live = [d for d in range(nd) if self.alive[d] and (F[d] > NEG / 2 or not P["ki"])]
         if not live: return R, F, U
         ox, oy, oh = self.ox, self.oy, self.oh
         where = {}
@@ -782,7 +927,7 @@ class SkyFleetController:
         if not free and not cargo: return R, F, U
         T0 = P["temp"]
         for it in range(iters):
-            if self.wk > lim: break
+            if self.wk > (lim if it >= P["itmin"] else hard): break
             T = T0 * (1.0 - it / iters)
             if cargo and (not free or rng.random() < 0.12):
                 o = cargo[int(rng.random() * len(cargo))]; rem = [o]
@@ -859,7 +1004,7 @@ class SkyFleetController:
             pass
         # never lose a map to an unforeseen case: first keep flying the last plan ...
         try:
-            self.sig = None; self.fin = None; self.eco = 0
+            self.sig = None; self.fin = None; self.eco = 0; self.rec = None
             self.prep(state)
             A = self.act_all(state)
             # drones without a plan get work by simple rules
@@ -868,6 +1013,7 @@ class SkyFleetController:
             if idle:
                 used = {self.on[o] for r in self.R for i, q in enumerate(r) for o in (q if i == 0 else q[1])}
                 A = [a for a in A if a["drone_id"] not in idle] + self.simple(state, idle, used)
+            for a in A: a["debug_label"] = "backup plan"   # visible in the replay: the planner failed on this tick
             return A
         except Exception:
             pass
@@ -1005,12 +1151,25 @@ class SkyFleetController:
             if v <= NEG / 2:
                 # infeasible: keep cargo only, try charge stops
                 r, v = self.repair(d, r)
+            elif cg and P["dc"]:
+                self.lpen = 0.0; self._reval(d, r)
+                if self.lpen > 0.0:
+                    # the plan crosses a no-fly zone: is it better to give up some of the cargo?
+                    bs = v + 250.0; br = None; L = [o for i, s in enumerate(r) for o in (s if i == 0 else s[1]) if o in cg]
+                    for q in [[o] for o in L] + ([L] if len(L) > 1 else []):
+                        r2 = r
+                        for o in q: r2 = self.drop(r2, o)
+                        v2 = self.reval(d, r2)
+                        if v2 > bs: bs = v2; br = r2
+                    if br is not None: r = br; v = bs
             R[d] = r; F[d] = v
         self.R = R; self.F = F
 
     def _decide(self, st):
         # work limit for this tick; shrinks when the budget for the map runs low
-        lim = self.wk + min(P["wtick"] * 1e6, max(5e4, 12.0 * (P["wmax"] * 1e6 - self.wk) / (TMAX + 1 - st["tick"])))
+        lt = TMAX + 1 - st["tick"]; w0 = self.wk; cap = P["wtick"] * 1e6
+        lim = w0 + min(cap, max(P["wmin"] * 1e6, P["wf"] * (P["wmax"] * 1e6 - w0) / lt))      # the search stops here (after itmin steps)
+        hard = w0 + min(cap, max(P["wmin"] * 1e6, 4.0 * (P["whard"] * 1e6 - w0) / lt))        # nothing optional goes on beyond this
         self.prep(st)
         seen = self.seen; R = list(self.R); F = list(self.F)
         inr = set()
@@ -1018,34 +1177,35 @@ class SkyFleetController:
             for i, s in enumerate(r): inr.update(s if i == 0 else s[1])
         U = [o for o in sorted(seen) if o not in inr and not self.loaded[o]]
         it = P["iters"]
-        left = P["wmax"] * 1e6 - self.wk
-        if left < 0.45 * P["wmax"] * 1e6 * (TMAX - self.now) / TMAX: it = max(4, int(it * max(0.0, left) / (0.45 * P["wmax"] * 1e6 * (TMAX - self.now) / TMAX)))
         # seed: greedy insertion of everything unassigned
         live = [d for d in range(self.nd) if self.alive[d]]
         left = []
         for o in sorted(U, key=lambda q: -self.ov[q]):
-            if self.wk > lim: left.append(o); continue
-            bg = 0.0; b = None
+            if self.wk > hard or self.now - self.offd.get(o, -99) < P["ofr"]: left.append(o); continue
+            bg = 0.0; b = None; self.offd[o] = self.now
             for d in live:
+                if F[d] <= NEG / 2 and P["ki"]: continue
                 v, r = self.best_ins(d, R[d], o)
                 if r is not None and v - F[d] > bg: bg = v - F[d]; b = (d, v, r)
             if b: R[b[0]] = b[2]; F[b[0]] = b[1]
             else: left.append(o)
-        R, F, U = self.improve(R, F, left, it, lim)
+        R, F, U = self.improve(R, F, left, it, lim, hard)
         self.R = R; self.F = F
         self.note(live, R)
         self.fh = {d: self.last_hub(d, R[d]) for d in live}
         # send idle drones to under-served hubs
         if P["tv"] > 0 and self.now < 190:
-            for d in live:
-                if len(R[d]) == 1 and not R[d][0] and self.dock[d] >= 0:
-                    self.tc = {}; self.rc = {}; self.set_ph()
+            idl = [d for d in live if len(R[d]) == 1 and not R[d][0] and self.dock[d] >= 0]
+            for d in idl:
+                if True:
+                    self.tc = {}; self.rc = {}; self.set_ph(d if d != idl[-1] else -1)
                     v0 = self.reval(d, R[d]); best = v0 + P["rel"]; bh = -1
                     for h in range(self.nh):
                         if h != self.dock[d]:
                             v = self.reval(d, ((), (h, ())))
                             if v > best: best = v; bh = h
                     if bh >= 0: R[d] = ((), (bh, ())); self.fh[d] = bh; self.note([d], R)
+        if P["pr"]: self.reserve()
         return self.act_all(st)
 
     def repair(self, d, r):
@@ -1061,7 +1221,16 @@ class SkyFleetController:
         for q in cands:
             v = self.reval(d, q) - 200.0 * (len(base) - sum(len(s) if i == 0 else len(s[1]) for i, s in enumerate(q)))
             if v > best: best = v; br = q
-        if br is None: br = ((),); 
+        if br is None:
+            br = ((),)
+            if P["sf"] and self.dock[d] < 0:
+                # nothing is safe: take the way that needs the least battery
+                be = 1e9; c = self.dc[d]; x = self.dx[d]; y = self.dy[d]; w = self.dw[d]; t = self.now
+                for h in range(self.nh):
+                    for j in range(len(base) + 1):
+                        e = self.pseg(d, c, x, y, base[:j], h, w, t)[0]
+                        self.eco = 1; e = min(e, self.pseg(d, c, x, y, base[:j], h, w, t)[0]); self.eco = 0
+                        if e < be: be = e; br = (base[:j], (h, base[j:]))
         return br, self.reval(d, br)
 
     # ------------------------------------------------------------------ execution
@@ -1109,8 +1278,8 @@ class SkyFleetController:
         if n <= left and self.db[d] >= e + 1.0: return False
         return self.db[d] >= self.hov(self.dx[d], self.dy[d], self.now)
 
-    def guard(self, d, a):
-        """Last line of defence: never execute a move that leaves no reachable hub."""
+    def guard(self, d, a, need=1e9):
+        """Last line of defence: never execute a move that leaves no reachable hub (need: battery the current plan takes)."""
         c = self.dc[d]; b = self.db[d]; t = self.now; x = self.dx[d]; y = self.dy[d]
         if b > 0.55 * self.BMX[c]: return a
         ax = min(1000.0, max(0.0, a["x"] + self.DX[t])); ay = min(1000.0, max(0.0, a["y"] + self.DY[t]))
@@ -1127,6 +1296,7 @@ class SkyFleetController:
         e, h, n = self.home(d, x, y, t)
         if b < e + 0.1 and b >= self.hov(x, y, t):
             return {"type": "IDLE", "drone_id": self.did[d], "debug_label": "end hover"}
+        if P["sf"] and need < e: return a
         if self.dock[d] >= 0 and b < e + 1.0:
             return {"type": "CHARGE", "drone_id": self.did[d], "hub_id": self.hid[self.dock[d]], "debug_label": "guard charge"}
         self.R[d] = ((),)
@@ -1185,7 +1355,7 @@ class SkyFleetController:
                     if b < self.BMX[c] - 0.01: chreq.setdefault(dock, []).append((1, d))
                     else: acts.append({"type": "IDLE", "drone_id": did, "debug_label": "standby"})
                     continue
-            planned = False
+            planned = False; e1 = 1e9
             if a is None:
                 if dock < 0 and (d0 or len(r) > 1):
                     eh = r[1][0] if len(r) > 1 else self.tmn(d, d0[-1])
@@ -1199,7 +1369,9 @@ class SkyFleetController:
                     else:
                         eh = r[1][0] if len(r) > 1 else self.tmn(d, o); nx = self.hx[eh]; ny = self.hy[eh]
                     if self.oh[o] == -2: a = self.go(d, self.ox[o], self.oy[o], self.SEN[c] - 3.0, nx, ny, "scan")
-                    else: a = self.go(d, self.ox[o], self.oy[o], RD, nx, ny, "to " + self.on[o])
+                    else:
+                        nx, ny = self.dleg(c, x, y, o, t, nx, ny)[1:]
+                        a = self.go(d, self.ox[o], self.oy[o], RD, nx, ny, "to " + self.on[o])
                 elif len(r) == 1 and self.hover_ok(d):
                     a = {"type": "IDLE", "drone_id": did, "debug_label": "end hover"}
                 else:
@@ -1207,7 +1379,10 @@ class SkyFleetController:
                     nx = self.hx[h]; ny = self.hy[h]
                     if len(r) > 1 and r[1][1]: nx = self.ox[r[1][1][0]]; ny = self.oy[r[1][1][0]]
                     a = self.go(d, self.hx[h], self.hy[h], RH, nx, ny, "to " + self.hid[h])
-            if a["type"] == "MOVE" and not planned: a = self.guard(d, a)
+            if a["type"] == "MOVE" and dock >= 0 and any(zs <= t <= ze <= t + P["zw"] and hypot(x - zx, y - zy) <= zr for zx, zy, zr, zs, ze in self.Z):
+                # the hub lies in a no-fly zone that ends soon: every take-off now would count as a violation
+                self.eco = 0; self.fin = None; chreq.setdefault(dock, []).append((1, d)); continue
+            if a["type"] == "MOVE" and not planned: a = self.guard(d, a, e1)
             self.eco = 0; self.fin = None
             acts.append(a)
         self.fin = None
