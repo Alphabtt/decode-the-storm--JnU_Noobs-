@@ -1111,7 +1111,7 @@ class SkyFleetController:
             if now <= self.oe[i]: seen.add(i)
         self.seen = seen
         self.dx = []; self.dy = []; self.db = []; self.dw = []; self.cargo = []; self.dock = []; self.alive = []
-        for d in st["drones"]:
+        for d in sorted(st["drones"], key=lambda q: dix[q["id"]]):      # always in the order of the config
             self.dx.append(d["x"]); self.dy.append(d["y"]); self.db.append(d["battery"]); self.dw.append(d["payload_weight"])
             self.cargo.append(tuple(self.oid[o] for o in d["cargo"])); self.alive.append(not d["crashed"])
             k = -1
