@@ -27,7 +27,7 @@ P = {
     "mix": "",
     "hs": 0.30, "rs": 0.42,     # budget shares of HEAVY and RUNNER in the draft (rest: SCOUT)
     "hm": 0,                 # 1: home hubs in proportion to charging pads
-    "rs0": 0.6,              # RUNNER share below a budget of 700 (no HEAVY there)
+    "lo": 640, "rs0": 0.6,              # below a budget of lo: RUNNER share, no HEAVY
     "tv": 1.0, "rel": 30.0, "bout": 0.5,
     "L0": 11.0, "q": 0.6, "Hz": 25, "xw": 0.6, "al": 0.5,   # near-term value of an available drone given who else is available
     "cs": 0.0,               # class scarcity exponent (demand share / supply share of a class)
@@ -65,8 +65,8 @@ class SkyFleetController:
         if P["mix"]: nS, nR, nH = (int(q) for q in P["mix"].split("/"))
         else:
             best = None; fit = 700 <= B <= 1300 and (cS, cR, cH) == (80, 110, 150)
-            # very small budgets: more drones beat bigger drones (measured at 600 and 650)
-            hs, rs = (0.0, P["rs0"]) if B < 700 else (P["hs"], P["rs"])
+            # very small budgets: more drones beat bigger drones (measured at 500 and 600); from 640 on one HEAVY is the safer choice
+            hs, rs = (0.0, P["rs0"]) if B < P["lo"] else (P["hs"], P["rs"])
             for nH in range(B // cH + 1):
                 for nR in range((B - nH * cH) // cR + 1):
                     nS = min(mx - nH - nR, (B - nH * cH - nR * cR) // cS)
